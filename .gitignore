@@ -1,0 +1,8 @@
+/build*/
+/dist/
+*.user
+*.log
+*.bmp
+.DS_Store
+.vscode/
+.idea/

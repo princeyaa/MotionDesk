@@ -1,0 +1,102 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: win64_msvc2022_64
+            package: windows-x64
+          - os: macos-15
+            arch: clang_64
+            package: macos-arm64
+          - os: ubuntu-24.04
+            arch: linux_gcc_64
+            package: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install X11 dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxcb1-dev libxcb-cursor0 libgl1-mesa-dev libpulse0 libxkbcommon-x11-0 patchelf
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4
+        with:
+          version: '6.9.3'
+          arch: ${{ matrix.arch }}
+          modules: 'qtmultimedia qtimageformats'
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Build
+        run: cmake --build build --config Release --parallel 3
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error --timeout 90
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+      - name: Stage package
+        shell: bash
+        run: |
+          mkdir -p stage/MotionDesk
+          cp LICENSE README.md docs/BUILDING.md stage/MotionDesk/
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" > stage/MotionDesk/SOURCE.txt
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: |
+          Copy-Item build/Release/MotionDesk.exe stage/MotionDesk/
+          windeployqt --release --no-compiler-runtime --qmldir qml stage/MotionDesk/MotionDesk.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path 'stage/MotionDesk/avcodec-*.dll')) { throw 'Missing FFmpeg libraries' }
+          Compress-Archive -Path stage/MotionDesk -DestinationPath MotionDesk-windows-x64.zip
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          cp -R build/MotionDesk.app stage/MotionDesk/
+          macdeployqt stage/MotionDesk/MotionDesk.app -qmldir="$PWD/qml" -always-overwrite
+          test -n "$(find stage/MotionDesk -name 'libavcodec*.dylib' -print)"
+          ditto -c -k --keepParent stage/MotionDesk MotionDesk-macos-arm64.zip
+      - name: Package Linux X11
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dest="$PWD/stage/MotionDesk"
+          cp build/MotionDesk "$dest/"
+          mkdir -p "$dest"/{lib,qml,plugins/platforms}
+          cp -a "$QT_ROOT_DIR"/qml/{QtQuick,QtQml,QtMultimedia} "$dest/qml/"
+          for module in Qt QtCore; do
+            if test -d "$QT_ROOT_DIR/qml/$module"; then cp -a "$QT_ROOT_DIR/qml/$module" "$dest/qml/"; fi
+          done
+          cp -a "$QT_PLUGIN_PATH"/{imageformats,iconengines,multimedia,xcbglintegrations} "$dest/plugins/"
+          cp "$QT_PLUGIN_PATH"/platforms/libq{xcb,offscreen}.so "$dest/plugins/platforms/"
+          printf '[Paths]\nPrefix=.\nPlugins=plugins\nQmlImports=qml\n' > "$dest/qt.conf"
+
+          # Only bundle libraries from the SDK. Keep the host's system and GPU drivers.
+          ldd "$dest/MotionDesk" > build/deps.txt
+          find "$dest/plugins" "$dest/qml" -name '*.so' -exec ldd {} + >> build/deps.txt
+          awk -v root="$QT_ROOT_DIR/lib/" '$2 == "=>" && index($3, root) == 1 {print $1}' build/deps.txt |
+            sort -u | while read -r lib; do cp -L "$QT_ROOT_DIR/lib/$lib" "$dest/lib/"; done
+          test -n "$(find "$dest/lib" -name 'libavcodec.so.*' -print -quit)"
+          patchelf --force-rpath --set-rpath '$ORIGIN/lib' "$dest/MotionDesk"
+          unset LD_LIBRARY_PATH QT_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH
+          QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software timeout 60 "$dest/MotionDesk" --smoke-test
+          tar -C stage -czf MotionDesk-linux-x64.tar.gz MotionDesk
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: MotionDesk-${{ matrix.package }}
+          path: MotionDesk-${{ matrix.package }}.*
+          if-no-files-found: error
+          compression-level: 0
